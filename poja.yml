@@ -27,7 +27,7 @@ gen_api_client:
   with_gen_clients: 'false'
   with_publish_to_npm_registry: 'false'
 general:
-  app_name: hcp-37762aa0
+  app_name: poja-health-checker
   cli_version: 21.7.1
   custom_java_deps: poja-custom-java-deps.txt
   custom_java_env_vars: poja-custom-java-env-vars.txt

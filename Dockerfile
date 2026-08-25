@@ -15,7 +15,7 @@ RUN ./gradlew --no-daemon clean bootJar collectPlaywrightDriverBundle -x test
 # it is excluded from the build so the frontal's zip stays under Lambda's 250 MB
 # unzipped quota, and only the worker actually drives a browser.
 RUN mkdir -p /out && cd /out \
- && jar xf /build/build/libs/hcp-37762aa0.jar \
+ && jar xf /build/build/libs/poja-health-checker.jar \
  && cp /build/build/playwright-driver/driver-bundle-*.jar BOOT-INF/lib/
 
 # Carries Chromium and its system libraries under /ms-playwright. Its tag must stay
