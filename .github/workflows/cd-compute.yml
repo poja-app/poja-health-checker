@@ -19,15 +19,80 @@ on:
 
   workflow_call:
 
+# The three jobs below are split so that a failure late in the deploy does not
+# cost another worker image build. worker-image and frontal-package run in
+# parallel, deploy consumes what they produced, and each job is replayable on its
+# own: re-running only the failed job keeps the other's output and artifact.
 jobs:
-  deploy-api:
+  worker-image:
+    name: Worker image
     if: ${{ github.ref_name == 'prod' || github.ref_name == 'preprod' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30 # the worker image carries a browser
 
     env:
       AWS_REGION: eu-west-3
-      
+      REPOSITORY: poja-health-checker-worker
+
+    outputs:
+      image-uri: ${{ steps.image.outputs.uri }}
+
+    steps:
+      - uses: actions/checkout@v4.1.6
+
+      - uses: hei-school/aws-credentials-setter@v1.0.3
+        with:
+          secrets: ${{ toJSON(secrets) }}
+          region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - name: Ensure the repository exists
+        run: |
+          aws ecr describe-repositories --repository-names "$REPOSITORY" > /dev/null 2>&1 \
+            || aws ecr create-repository \
+                 --repository-name "$REPOSITORY" \
+                 --image-tag-mutability IMMUTABLE \
+                 --image-scanning-configuration scanOnPush=true
+
+          # Expire everything but the most recent images, so the ~2 GB worker image
+          # does not accumulate one copy per deploy.
+          aws ecr put-lifecycle-policy \
+            --repository-name "$REPOSITORY" \
+            --lifecycle-policy-text '{"rules":[{"rulePriority":1,"description":"keep the last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+
+      # Both workers share this one image. Building it here rather than letting
+      # sam build it per function keeps it to a single build and a single push.
+      - name: Build and push the worker image
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE_URI="$REGISTRY/$REPOSITORY:$GITHUB_SHA"
+          echo "uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+          # Tags are immutable, so a re-run cannot push over the one it pushed
+          # last time. Reusing the image already in the registry is what makes
+          # this job replayable instead of a dead end.
+          if aws ecr describe-images \
+               --repository-name "$REPOSITORY" \
+               --image-ids imageTag="$GITHUB_SHA" > /dev/null 2>&1; then
+            echo "$IMAGE_URI is already in the registry, skipping the build"
+            exit 0
+          fi
+
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+
+  frontal-package:
+    name: Frontal package
+    if: ${{ github.ref_name == 'prod' || github.ref_name == 'preprod' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      AWS_REGION: eu-west-3
 
     steps:
       - uses: actions/checkout@v4.1.6
@@ -72,33 +137,53 @@ jobs:
 
       - run: sam build
 
-      - uses: aws-actions/amazon-ecr-login@v2
-        id: ecr
+      # Handing the build over as an artifact is what lets deploy be re-run on
+      # its own without paying for this job again.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontal-package-${{ github.sha }}
+          path: .aws-sam/build
+          retention-days: 1
+          overwrite: true
 
-      # Both workers share this one image. Building it here rather than letting
-      # sam build it per function keeps it to a single build and a single push.
-      - name: Build and push the worker image
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-          REPOSITORY: poja-health-checker-worker
-        run: |
-          aws ecr describe-repositories --repository-names "$REPOSITORY" > /dev/null 2>&1 \
-            || aws ecr create-repository \
-                 --repository-name "$REPOSITORY" \
-                 --image-tag-mutability IMMUTABLE \
-                 --image-scanning-configuration scanOnPush=true
+  deploy:
+    name: Deploy
+    needs:
+      - worker-image
+      - frontal-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-          # Expire everything but the most recent images, so the ~2 GB worker image
-          # does not accumulate one copy per deploy.
-          aws ecr put-lifecycle-policy \
-            --repository-name "$REPOSITORY" \
-            --lifecycle-policy-text '{"rules":[{"rulePriority":1,"description":"keep the last 5 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":5},"action":{"type":"expire"}}]}'
+    env:
+      AWS_REGION: eu-west-3
+      WORKER_IMAGE_URI: ${{ needs.worker-image.outputs.image-uri }}
 
-          IMAGE_URI="$REGISTRY/$REPOSITORY:${{ github.sha }}"
-          docker build -t "$IMAGE_URI" .
-          docker push "$IMAGE_URI"
-          echo "WORKER_IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+    steps:
+      # The built template comes from the artifact, but sam still reads the repo
+      # for everything the build does not carry.
+      - uses: actions/checkout@v4.1.6
+
+      - uses: hei-school/aws-credentials-setter@v1.0.3
+        with:
+          secrets: ${{ toJSON(secrets) }}
+          region: ${{ env.AWS_REGION }}
+
+      # Artifacts belong to the run, not the attempt, so a re-run of this job
+      # alone still finds what frontal-package uploaded earlier.
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontal-package-${{ github.sha }}
+          path: .aws-sam/build
 
       - name: Deploy application
-        run: sam deploy --no-confirm-changeset --no-fail-on-empty-changeset --stack-name ${{ github.ref_name }}-compute-poja-health-checker --capabilities CAPABILITY_IAM --parameter-overrides Env=${{ github.ref_name }} WorkerImageUri=$WORKER_IMAGE_URI --resolve-s3 --image-repository ${WORKER_IMAGE_URI%:*} --tags app=poja-health-checker env=${{ github.ref_name }} poja:createdby=poja
-
+        run: |
+          sam deploy \
+            --template-file .aws-sam/build/template.yaml \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --stack-name ${{ github.ref_name }}-compute-poja-health-checker \
+            --capabilities CAPABILITY_IAM \
+            --parameter-overrides Env=${{ github.ref_name }} WorkerImageUri="$WORKER_IMAGE_URI" \
+            --resolve-s3 \
+            --image-repository "${WORKER_IMAGE_URI%:*}" \
+            --tags app=poja-health-checker env=${{ github.ref_name }} poja:createdby=poja
