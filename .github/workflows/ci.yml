@@ -29,6 +29,9 @@ jobs:
         with:
           java-version: '21'
           distribution: 'corretto'
+
+      - uses: gradle/actions/setup-gradle@v6.3.0
+
       - run: chmod +x gradlew
       - run: chmod +x .shell/publish_gen_to_maven_local.sh
       - run: |
